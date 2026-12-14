@@ -1,61 +1,49 @@
 
 import os
+import hmac
 import logging
 import asyncpg
+from contextlib import asynccontextmanager
 
+from fastapi import FastAPI, Request, HTTPException
 from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
     LabeledPrice
 )
 from telegram.ext import (
-    Application,
-    CommandHandler,
-    CallbackQueryHandler,
-    PreCheckoutQueryHandler,
-    MessageHandler,
-    ContextTypes,
-    filters
+    Application, CommandHandler, CallbackQueryHandler,
+    PreCheckoutQueryHandler, MessageHandler,
+    ContextTypes, filters
 )
-
-# =========================
-# ZENPAY CONFIGURATION
-# =========================
-
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-DATABASE_URL = os.getenv("DATABASE_URL")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ZENPAY")
 
-db = None
+TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+DATABASE_URL = os.environ["DATABASE_URL"]
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 
-# Test prices in Telegram Stars (XTR)
 PRODUCTS = {
     "ff100": ("Free Fire - 100 Diamonds", 30, "games"),
     "ff310": ("Free Fire - 310 Diamonds", 85, "games"),
     "pubg60": ("PUBG Mobile - 60 UC", 35, "games"),
     "pubg325": ("PUBG Mobile - 325 UC", 170, "games"),
-
     "stars50": ("Telegram - 50 Stars", 40, "stars"),
     "stars100": ("Telegram - 100 Stars", 75, "stars"),
     "stars250": ("Telegram - 250 Stars", 180, "stars"),
-
     "premium3": ("Telegram Premium - 3 months", 500, "premium"),
     "premium6": ("Telegram Premium - 6 months", 900, "premium"),
     "premium12": ("Telegram Premium - 12 months", 1600, "premium"),
 }
 
+db = None
+bot_app = None
 
-# =========================
-# DATABASE
-# =========================
 
-async def init_db(app):
+async def init_database():
     global db
-
     db = await asyncpg.create_pool(DATABASE_URL)
 
     async with db.acquire() as conn:
@@ -73,143 +61,73 @@ async def init_db(app):
             )
         """)
 
-    logger.info("ZENPAY DATABASE CONNECTED")
-
-
-async def close_db(app):
-    global db
-
-    if db:
-        await db.close()
-
-
-# =========================
-# MAIN MENU
-# =========================
 
 def main_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎮 Game Donat", callback_data="games")],
+        [InlineKeyboardButton("⭐ Telegram Stars", callback_data="stars")],
+        [InlineKeyboardButton("👑 Telegram Premium", callback_data="premium")],
+        [InlineKeyboardButton("📦 My Orders", callback_data="myorders")],
+        [InlineKeyboardButton("☎️ Support", callback_data="support")]
+    ])
 
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "🎮 Game Donat",
-                callback_data="games"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "⭐ Telegram Stars",
-                callback_data="stars"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "👑 Telegram Premium",
-                callback_data="premium"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📦 My Orders",
-                callback_data="myorders"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "☎️ Support",
-                callback_data="support"
-            )
-        ]
-    ]
-
-    return InlineKeyboardMarkup(keyboard)
-
-
-# =========================
-# START COMMAND
-# =========================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    user = update.effective_user
-
-    text = (
-        "💙 ZENPAY SHOP\n"
-        "━━━━━━━━━━━━━━━━\n\n"
-        f"Hello, {user.first_name}!\n\n"
-        "Welcome to ZENPAY.\n"
-        "Choose your digital service below:"
-    )
-
     await update.message.reply_text(
-        text,
+        "💙 ZENPAY SHOP\n"
+        "━━━━━━━━━━━━━━\n"
+        "Welcome to ZENPAY!\n\n"
+        "Choose your service:",
         reply_markup=main_menu()
     )
 
 
-# =========================
-# CATEGORY HANDLER
-# =========================
-
 async def category(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     query = update.callback_query
     await query.answer()
 
     section = query.data
 
     if section == "myorders":
-
         rows = await db.fetch(
             """
             SELECT id, product, amount, status
-            FROM orders
-            WHERE user_id=$1
-            ORDER BY id DESC
-            LIMIT 10
+            FROM orders WHERE user_id=$1
+            ORDER BY id DESC LIMIT 10
             """,
             query.from_user.id
         )
 
         if not rows:
-            await query.message.reply_text(
-                "📦 You have no orders yet."
-            )
+            await query.message.reply_text("You have no orders yet.")
             return
 
         text = "📦 YOUR ORDERS\n\n"
-
         for row in rows:
             text += (
                 f"Order #{row['id']}\n"
-                f"Product: {row['product']}\n"
-                f"Price: ⭐ {row['amount']}\n"
-                f"Status: {row['status']}\n\n"
+                f"{row['product']}\n"
+                f"⭐ {row['amount']} | {row['status']}\n\n"
             )
 
         await query.message.reply_text(text)
         return
 
     if section == "support":
-
         await query.message.reply_text(
-            "☎️ ZENPAY SUPPORT\n\n"
-            "Please contact the administrator."
+            "☎️ ZENPAY SUPPORT\n"
+            "Contact the shop administrator for assistance."
         )
         return
 
     items = [
-        (key, value)
-        for key, value in PRODUCTS.items()
+        (key, value) for key, value in PRODUCTS.items()
         if value[2] == section
     ]
 
     keyboard = []
 
-    for key, product in items:
-
-        name, price, _ = product
-
+    for key, (name, price, _) in items:
         keyboard.append([
             InlineKeyboardButton(
                 f"{name} — ⭐ {price}",
@@ -218,35 +136,33 @@ async def category(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
 
     keyboard.append([
-        InlineKeyboardButton(
-            "⬅️ Back",
-            callback_data="home"
-        )
+        InlineKeyboardButton("⬅️ Back", callback_data="home")
     ])
 
     await query.message.reply_text(
-        "💙 ZENPAY CATALOG\n\nChoose your product:",
+        "💙 Choose a product:",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
 
-# =========================
-# PRODUCT PURCHASE
-# =========================
+async def home(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.message.reply_text(
+        "💙 ZENPAY MAIN MENU",
+        reply_markup=main_menu()
+    )
+
 
 async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     query = update.callback_query
     await query.answer()
 
-    product_id = query.data.split(":")[1]
-
+    product_id = query.data.split(":", 1)[1]
     product = PRODUCTS.get(product_id)
 
     if not product:
-        await query.message.reply_text(
-            "Product not found."
-        )
+        await query.message.reply_text("Product unavailable.")
         return
 
     name, price, _ = product
@@ -258,23 +174,15 @@ async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
         payload=product_id,
         provider_token="",
         currency="XTR",
-        prices=[
-            LabeledPrice(name, price)
-        ]
+        prices=[LabeledPrice(name, price)]
     )
 
-
-# =========================
-# PAYMENT VERIFICATION
-# =========================
 
 async def precheckout(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-
     query = update.pre_checkout_query
-
     product = PRODUCTS.get(query.invoice_payload)
 
     if not product:
@@ -284,12 +192,9 @@ async def precheckout(
         )
         return
 
-    expected_name, expected_price, _ = product
+    _, expected_price, _ = product
 
-    if (
-        query.currency != "XTR"
-        or query.total_amount != expected_price
-    ):
+    if query.currency != "XTR" or query.total_amount != expected_price:
         await query.answer(
             ok=False,
             error_message="Invalid payment amount."
@@ -299,15 +204,10 @@ async def precheckout(
     await query.answer(ok=True)
 
 
-# =========================
-# SUCCESSFUL PAYMENT
-# =========================
-
 async def successful_payment(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-
     payment = update.message.successful_payment
     user = update.effective_user
 
@@ -315,23 +215,16 @@ async def successful_payment(
 
     if not product:
         await update.message.reply_text(
-            "Payment received. Contact support."
+            "Payment received. Please contact support."
         )
         return
 
     name, price, _ = product
 
-    await db.execute(
+    result = await db.execute(
         """
         INSERT INTO orders
-        (
-            user_id,
-            username,
-            product,
-            amount,
-            currency,
-            charge_id
-        )
+        (user_id, username, product, amount, currency, charge_id)
         VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (charge_id) DO NOTHING
         """,
@@ -344,15 +237,13 @@ async def successful_payment(
     )
 
     await update.message.reply_text(
-        "✅ PAYMENT SUCCESSFUL!\n\n"
+        "✅ PAYMENT RECEIVED!\n\n"
         f"Product: {name}\n"
         f"Paid: ⭐ {payment.total_amount}\n\n"
-        "Your order has been received.\n"
-        "Our administrator will process it."
+        "Your order is waiting for administrator processing."
     )
 
-    if ADMIN_ID:
-
+    if ADMIN_ID and result != "INSERT 0 0":
         await context.bot.send_message(
             ADMIN_ID,
             "🛒 NEW ZENPAY ORDER\n\n"
@@ -364,15 +255,10 @@ async def successful_payment(
         )
 
 
-# =========================
-# ADMIN COMMAND
-# =========================
-
 async def admin_orders(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-
     if not ADMIN_ID or update.effective_user.id != ADMIN_ID:
         await update.message.reply_text("Access denied.")
         return
@@ -380,114 +266,93 @@ async def admin_orders(
     rows = await db.fetch(
         """
         SELECT id, user_id, product, amount, status
-        FROM orders
-        ORDER BY id DESC
-        LIMIT 20
+        FROM orders ORDER BY id DESC LIMIT 20
         """
     )
 
     if not rows:
-        await update.message.reply_text(
-            "No orders yet."
-        )
+        await update.message.reply_text("No orders yet.")
         return
 
-    text = "📊 ZENPAY ADMIN PANEL\n\n"
+    text = "📊 ZENPAY ADMIN ORDERS\n\n"
 
     for row in rows:
-
         text += (
-            f"#{row['id']}\n"
-            f"User: {row['user_id']}\n"
-            f"Product: {row['product']}\n"
-            f"Price: ⭐ {row['amount']}\n"
-            f"Status: {row['status']}\n\n"
+            f"#{row['id']} | User: {row['user_id']}\n"
+            f"{row['product']}\n"
+            f"⭐ {row['amount']} | {row['status']}\n\n"
         )
 
     await update.message.reply_text(text)
 
 
-# =========================
-# BACK TO HOME
-# =========================
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global bot_app
 
-async def home(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+    if not BASE_URL:
+        raise RuntimeError("RENDER_EXTERNAL_URL is missing")
 
-    query = update.callback_query
-    await query.answer()
+    await init_database()
 
-    await query.message.reply_text(
-        "💙 ZENPAY MAIN MENU",
-        reply_markup=main_menu()
-    )
+    bot_app = Application.builder().token(TOKEN).build()
 
-
-# =========================
-# APPLICATION
-# =========================
-
-def main():
-
-    if not TOKEN or not DATABASE_URL:
-        raise RuntimeError(
-            "BOT_TOKEN and DATABASE_URL are required."
-        )
-
-    app = (
-        Application.builder()
-        .token(TOKEN)
-        .post_init(init_db)
-        .post_shutdown(close_db)
-        .build()
-    )
-
-    app.add_handler(
-        CommandHandler("start", start)
-    )
-
-    app.add_handler(
-        CommandHandler("orders", admin_orders)
-    )
-
-    app.add_handler(
-        CallbackQueryHandler(
-            home,
-            pattern="^home$"
-        )
-    )
-
-    app.add_handler(
+    bot_app.add_handler(CommandHandler("start", start))
+    bot_app.add_handler(CommandHandler("orders", admin_orders))
+    bot_app.add_handler(CallbackQueryHandler(home, pattern="^home$"))
+    bot_app.add_handler(
         CallbackQueryHandler(
             category,
             pattern="^(games|stars|premium|myorders|support)$"
         )
     )
+    bot_app.add_handler(
+        CallbackQueryHandler(buy, pattern="^buy:")
+    )
+    bot_app.add_handler(PreCheckoutQueryHandler(precheckout))
+    bot_app.add_handler(
+        MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment)
+    )
 
-    app.add_handler(
-        CallbackQueryHandler(
-            buy,
-            pattern="^buy:"
+    await bot_app.initialize()
+    await bot_app.start()
+
+    await bot_app.bot.set_webhook(
+        url=f"{BASE_URL}/telegram/webhook",
+        secret_token=WEBHOOK_SECRET or None,
+        allowed_updates=Update.ALL_TYPES
+    )
+
+    logger.info("ZENPAY webhook started")
+
+    try:
+        yield
+    finally:
+        await bot_app.bot.delete_webhook()
+        await bot_app.stop()
+        await bot_app.shutdown()
+        await db.close()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/")
+async def health():
+    return {"status": "ZENPAY online"}
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(request: Request):
+    if WEBHOOK_SECRET:
+        supplied = request.headers.get(
+            "X-Telegram-Bot-Api-Secret-Token", ""
         )
-    )
+        if not hmac.compare_digest(supplied, WEBHOOK_SECRET):
+            raise HTTPException(status_code=403, detail="Forbidden")
 
-    app.add_handler(
-        PreCheckoutQueryHandler(precheckout)
-    )
+    data = await request.json()
+    update = Update.de_json(data, bot_app.bot)
+    await bot_app.process_update(update)
 
-    app.add_handler(
-        MessageHandler(
-            filters.SUCCESSFUL_PAYMENT,
-            successful_payment
-        )
-    )
-
-    logger.info("ZENPAY BOT STARTING...")
-
-    app.run_polling()
-
-
-if __name__ == "__main__":
-    main()
+    return {"ok": True}
